@@ -47,6 +47,7 @@ from .provider_hooks import run_after_scale_down_hooks, run_before_scale_down_ho
 from .ordered_set import OrderedSet as set
 
 from github import Auth, Github
+from github.GithubException import UnknownObjectException
 from github.Repository import Repository
 from github.SelfHostedActionsRunner import SelfHostedActionsRunner
 
@@ -102,6 +103,54 @@ def _server_age_components(server: ProviderServer) -> tuple[int, int, int, int]:
     hours, rem = divmod(rem, 3600)
     minutes, seconds = divmod(rem, 60)
     return days, hours, minutes, seconds
+
+
+def try_remove_idle_runner(repo: Repository, runner: SelfHostedActionsRunner) -> bool:
+    """Remove the runner from GitHub if it is still idle.
+
+    GitHub refuses to remove a busy runner, so success is the atomic check
+    that a job was not assigned after the start-of-pass list.
+    """
+    try:
+        runner_is_busy = repo.get_self_hosted_runner(runner.id).busy
+    except UnknownObjectException:
+        return True
+    if runner_is_busy:
+        return False
+    removed = repo.remove_self_hosted_runner(runner)
+    if removed:
+        return True
+    try:
+        repo.get_self_hosted_runner(runner.id)
+    except UnknownObjectException:
+        return True
+    return False
+
+
+def server_has_registered_runner(repo: Repository, server_name: str) -> bool:
+    """True if any self-hosted runner name starts with *server_name*."""
+    return any(
+        registered.name.startswith(server_name)
+        for registered in repo.get_self_hosted_runners()
+    )
+
+
+def get_fresh_recyclable_server(
+    provider: CloudProvider, server: ProviderServer
+) -> ProviderServer | None:
+    """Current state of a recyclable server, or None if it is no longer recyclable.
+
+    The start-of-pass list can be stale: scale-up may have claimed and renamed it.
+    """
+    fresh = provider.get_server(server.name)
+    if (
+        fresh is None
+        or fresh.id != server.id
+        or fresh.status != CloudProvider.STATUS_OFF
+        or not fresh.name.startswith(recycle_server_name_prefix)
+    ):
+        return None
+    return fresh
 
 
 def unused_runner_action(
@@ -169,6 +218,9 @@ def delete_recyclable_server(
             recycle_ts = 0
 
         if recycle_ts <= 0:
+            fresh_server = get_fresh_recyclable_server(provider, server)
+            if fresh_server is None:
+                continue
             with Action(
                 f"Setting recycle timestamp for {server.name} before deletion",
                 stacklevel=stack_level + 1,
@@ -176,7 +228,7 @@ def delete_recyclable_server(
                 server_name=server_name,
             ):
                 provider.set_server_tags(
-                    server, {recycle_timestamp_label: str(now_ts)}
+                    fresh_server, {recycle_timestamp_label: str(now_ts)}
                 )
             continue
 
@@ -237,7 +289,13 @@ def delete_recyclable_server(
     while recyclable_servers:
         candidate_server, candidate_provider = recyclable_servers.pop()
         if candidate_provider.reserve_recycled_server(candidate_server):
-            recyclable_server = candidate_server
+            fresh = get_fresh_recyclable_server(
+                candidate_provider, candidate_server
+            )
+            if fresh is None:
+                candidate_provider.release_recycled_server(candidate_server)
+                continue
+            recyclable_server = fresh
             recyclable_provider = candidate_provider
             break
     if recyclable_server is None:
@@ -669,6 +727,26 @@ def scale_down(
                                     f"provider={(getattr(_sp, 'name', 'unknown') if _sp is not None else 'none')}, "
                                     f"recycle={recycle}"
                                 )
+                            # Start-of-pass list can be stale; a runner may have
+                            # registered since. If we cannot tell, keep the server.
+                            runner_registered = True
+                            with Action(
+                                f"Re-checking that server {server_name} has no runner",
+                                ignore_fail=True,
+                                server_name=server_name,
+                                interval=interval,
+                            ):
+                                runner_registered = server_has_registered_runner(
+                                    repo, server_name
+                                )
+                            if runner_registered:
+                                with Action(
+                                    f"Keeping server {server_name} as its runner is registered",
+                                    server_name=server_name,
+                                    interval=interval,
+                                ):
+                                    zombie_servers.pop(server_name)
+                                continue
                             if _sp is not None:
                                 result = recycle_server(
                                     reason="zombie",
@@ -774,6 +852,28 @@ def scale_down(
                             decision = unused_runner_action(
                                 runner_server, unused_runner.runner.status
                             )
+                            if decision == "leave":
+                                continue
+                            # GitHub may have assigned a job since the start-of-pass
+                            # list. Removal is the atomic busy check; only then retire.
+                            runner_removed = False
+                            with Action(
+                                f"Removing self-hosted runner {runner_name}",
+                                ignore_fail=True,
+                                server_name=runner_name,
+                                interval=interval,
+                            ):
+                                runner_removed = try_remove_idle_runner(
+                                    repo, unused_runner.runner
+                                )
+                            if not runner_removed:
+                                with Action(
+                                    f"Keeping runner {runner_name} as it could not be removed",
+                                    server_name=runner_name,
+                                    interval=interval,
+                                ):
+                                    unused_runners.pop(runner_name)
+                                continue
                             if decision == "recycle":
                                 result = recycle_server(
                                     reason="unused_runner",
@@ -792,21 +892,7 @@ def scale_down(
                                             location=runner_server.location,
                                             reason="unused",
                                         )
-                                unused_runners.pop(runner_name, None)
-                            elif decision == "deregister":
-                                # Dead: ephemeral runner killed before completing
-                                # never self-deregisters, and GitHub's offline
-                                # cleanup takes weeks. Online runners are left alone.
-                                with Action(
-                                    f"Removing offline runner {runner_name} with no server",
-                                    ignore_fail=True,
-                                    server_name=runner_name,
-                                    interval=interval,
-                                ):
-                                    repo.remove_self_hosted_runner(
-                                        unused_runner.runner
-                                    )
-                                    unused_runners.pop(runner_name, None)
+                            unused_runners.pop(runner_name, None)
 
             with Action(
                 "Checking which recyclable servers need to be deleted",
@@ -817,6 +903,12 @@ def scale_down(
                     if terminate.is_set():
                         break
                     recyclable_server, recyclable_provider = recyclable_servers[server_name]
+                    recyclable_server = get_fresh_recyclable_server(
+                        recyclable_provider, recyclable_server
+                    )
+                    if recyclable_server is None:
+                        recyclable_servers.pop(server_name)
+                        continue
                     result = recycle_server(
                         reason="unused_recyclable",
                         server=recyclable_server,

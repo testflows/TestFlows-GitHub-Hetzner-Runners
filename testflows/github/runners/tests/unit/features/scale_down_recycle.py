@@ -9,12 +9,16 @@ of this controller's keys for that provider.
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
+from github.GithubException import UnknownObjectException
 from testflows.core import *
 
 from testflows.github.runners.cloud_provider import ProviderServer, RetirementResult
 from testflows.github.runners.scale_down import (
     delete_recyclable_server,
+    get_fresh_recyclable_server,
     recycle_server,
+    server_has_registered_runner,
+    try_remove_idle_runner,
     unused_runner_action,
 )
 from testflows.github.runners.constants import (
@@ -35,6 +39,12 @@ def _server(name, server_type="cx22", location="nbg1"):
         location=location,
         created=datetime.now(timezone.utc),  # fresh -> age minutes ~0
     )
+
+
+def _lookup(provider, *servers):
+    by_name = {server.name: server for server in servers}
+    provider.get_server.side_effect = lambda name: by_name.get(name)
+    return provider
 
 
 def _provider(stored_ssh_key_name, name="hetzner"):
@@ -196,6 +206,7 @@ def delete_recyclable_resolves_provider_per_server(self):
     provider.reserve_recycled_server.return_value = True
     s1 = _server(f"{recycle_server_name_prefix}one")
     s2 = _server(f"{recycle_server_name_prefix}two")
+    _lookup(provider, s1, s2)
     with When("delete_recyclable_server is called with ProviderServers"):
         deleted = delete_recyclable_server(
             server_name="github-runner-9-0-cx22",
@@ -217,6 +228,7 @@ def delete_recyclable_skips_already_reserved_servers(self):
     provider.reserve_recycled_server.side_effect = [False, True]
     s1 = _server(f"{recycle_server_name_prefix}one")
     s2 = _server(f"{recycle_server_name_prefix}two")
+    _lookup(provider, s1, s2)
     with When("one candidate cannot be reserved"):
         deleted = delete_recyclable_server(
             server_name="github-runner-9-0-cx22",
@@ -255,6 +267,7 @@ def delete_recyclable_excludes_claimed_servers(self):
     provider.reserve_recycled_server.return_value = True
     claimed = _server(f"{recycle_server_name_prefix}claimed")
     free = _server(f"{recycle_server_name_prefix}free")
+    _lookup(provider, claimed, free)
     provider.is_recycle_claimed.side_effect = lambda s: s.name == claimed.name
     with When("one of the candidates is reserved for activation"):
         deleted = delete_recyclable_server(
@@ -334,6 +347,7 @@ def delete_recyclable_deletes_when_no_grace_anywhere(self):
     provider.is_recycle_claimed.return_value = False
     provider.reserve_recycled_server.return_value = True
     s = _server(f"{recycle_server_name_prefix}one")
+    _lookup(provider, s)
     deleted = delete_recyclable_server(
         server_name="github-runner-9-0-cx22",
         recyclable_servers=[(s, provider)],
@@ -358,6 +372,7 @@ def delete_recyclable_uses_global_grace_without_override(self):
     provider.reserve_recycled_server.return_value = True
     provider.get_server_tag.return_value = str(int(_time.time()) - 100)
     s = _server(f"{recycle_server_name_prefix}one")
+    _lookup(provider, s)
     deleted = delete_recyclable_server(
         server_name="github-runner-9-0-cx22",
         recyclable_servers=[(s, provider)],
@@ -381,6 +396,8 @@ def delete_recyclable_falls_back_to_random_across_currencies(self):
         p.reserve_recycled_server.return_value = True
     s1 = _server(f"{recycle_server_name_prefix}one")
     s2 = _server(f"{recycle_server_name_prefix}two")
+    _lookup(p_eur, s1)
+    _lookup(p_usd, s2)
     prices = {
         "hetzner": {"currency": "EUR", "prices": {"cx22": {"nbg1": 5.0}}},
         "aws": {"currency": "USD", "prices": {"cx22": {"nbg1": 5.0}}},
@@ -407,6 +424,7 @@ def delete_recyclable_uses_price_order_within_one_currency(self):
     provider.reserve_recycled_server.return_value = True
     s1 = _server(f"{recycle_server_name_prefix}one")
     s2 = _server(f"{recycle_server_name_prefix}two")
+    _lookup(provider, s1, s2)
     prices = {"hetzner": {"currency": "EUR", "prices": {"cx22": {"nbg1": 5.0}}}}
     with When("all candidates share one currency"), patch(
         "testflows.github.runners.scale_down.random.shuffle"
@@ -419,6 +437,189 @@ def delete_recyclable_uses_price_order_within_one_currency(self):
         )
     with Then("the cheapest ordering is used, not a shuffle"):
         shuffle.assert_not_called()
+
+
+def _github_404():
+    return UnknownObjectException(404, {"message": "Not Found"}, None)
+
+
+def _runner(busy=False, runner_id=7):
+    runner = MagicMock()
+    runner.id = runner_id
+    runner.busy = busy
+    return runner
+
+
+def _fresh_provider(server):
+    provider = MagicMock()
+    provider.get_server.return_value = server
+    return provider
+
+
+@TestScenario
+def remove_idle_runner_skips_busy(self):
+    """A runner that is busy at re-check must not be removed or treated as gone."""
+    repo = MagicMock()
+    runner = _runner()
+    repo.get_self_hosted_runner.return_value = _runner(busy=True)
+    with Then("busy is False and GitHub remove is not attempted"):
+        assert try_remove_idle_runner(repo, runner) is False
+        repo.remove_self_hosted_runner.assert_not_called()
+
+
+@TestScenario
+def remove_idle_runner_removes_when_idle(self):
+    """An idle re-check plus a successful GitHub remove is the atomic go-ahead."""
+    repo = MagicMock()
+    runner = _runner()
+    repo.get_self_hosted_runner.return_value = _runner(busy=False)
+    repo.remove_self_hosted_runner.return_value = True
+    with Then("the runner is gone and remove was called"):
+        assert try_remove_idle_runner(repo, runner) is True
+        repo.remove_self_hosted_runner.assert_called_once_with(runner)
+
+
+@TestScenario
+def remove_idle_runner_already_gone_is_safe(self):
+    """A 404 on re-check means the runner is already gone; treat as removed."""
+    repo = MagicMock()
+    runner = _runner()
+    repo.get_self_hosted_runner.side_effect = _github_404()
+    with Then("already-gone is True and remove is not attempted"):
+        assert try_remove_idle_runner(repo, runner) is True
+        repo.remove_self_hosted_runner.assert_not_called()
+
+
+@TestScenario
+def remove_idle_runner_refused_but_still_present_is_kept(self):
+    """GitHub refused the remove and the runner is still there: keep the server."""
+    repo = MagicMock()
+    runner = _runner()
+    repo.get_self_hosted_runner.side_effect = [_runner(busy=False), _runner(busy=True)]
+    repo.remove_self_hosted_runner.return_value = False
+    with Then("refused-and-present is False"):
+        assert try_remove_idle_runner(repo, runner) is False
+
+
+@TestScenario
+def remove_idle_runner_refused_because_already_gone_is_safe(self):
+    """GitHub refused the remove but a second lookup 404s: treat as removed."""
+    repo = MagicMock()
+    runner = _runner()
+    repo.get_self_hosted_runner.side_effect = [_runner(busy=False), _github_404()]
+    repo.remove_self_hosted_runner.return_value = False
+    with Then("refused-and-gone is True"):
+        assert try_remove_idle_runner(repo, runner) is True
+
+
+@TestScenario
+def zombie_recheck_true_when_runner_registered(self):
+    """A runner whose name starts with the server name means the zombie registered."""
+    repo = MagicMock()
+    runner = MagicMock()
+    runner.name = "github-runner-1-0-cx22"
+    repo.get_self_hosted_runners.return_value = [runner]
+    assert server_has_registered_runner(repo, "github-runner-1-0-cx22") is True
+
+
+@TestScenario
+def zombie_recheck_false_when_no_runner(self):
+    """No matching runner means the server is still unregistered."""
+    repo = MagicMock()
+    runner = MagicMock()
+    runner.name = "github-runner-other-0-cx22"
+    repo.get_self_hosted_runners.return_value = [runner]
+    assert server_has_registered_runner(repo, "github-runner-1-0-cx22") is False
+
+
+@TestScenario
+def fresh_recyclable_returns_server_when_still_pooled(self):
+    """Same id, still off, still recycle-named: the snapshot is still valid."""
+    server = _server(f"{recycle_server_name_prefix}one")
+    provider = _fresh_provider(server)
+    assert get_fresh_recyclable_server(provider, server) is server
+
+
+@TestScenario
+def fresh_recyclable_none_when_missing(self):
+    """Gone from the provider: do not delete from the stale snapshot."""
+    server = _server(f"{recycle_server_name_prefix}one")
+    provider = _fresh_provider(None)
+    assert get_fresh_recyclable_server(provider, server) is None
+
+
+@TestScenario
+def fresh_recyclable_none_when_id_changed(self):
+    """A different id under the same name is not the server we listed."""
+    server = _server(f"{recycle_server_name_prefix}one")
+    other = _server(f"{recycle_server_name_prefix}one")
+    other.id = "other-id"
+    provider = _fresh_provider(other)
+    assert get_fresh_recyclable_server(provider, server) is None
+
+
+@TestScenario
+def fresh_recyclable_none_when_powered_on(self):
+    """Scale-up has powered the server on: it is no longer recyclable."""
+    listed = _server(f"{recycle_server_name_prefix}one")
+    running = _server(f"{recycle_server_name_prefix}one")
+    running.status = "running"
+    provider = _fresh_provider(running)
+    assert get_fresh_recyclable_server(provider, listed) is None
+
+
+@TestScenario
+def fresh_recyclable_none_when_renamed(self):
+    """Scale-up has claimed and renamed the server: it is no longer recyclable."""
+    listed = _server(f"{recycle_server_name_prefix}one")
+    claimed = _server("github-runner-1-0-cx22")
+    claimed.id = listed.id
+    provider = _fresh_provider(claimed)
+    assert get_fresh_recyclable_server(provider, listed) is None
+
+
+@TestScenario
+def delete_recyclable_skips_stale_powered_on_snapshot(self):
+    """delete_recyclable_server must not delete a snapshot that is now running."""
+    provider = MagicMock(recycle_grace_period=None)
+    provider.is_recycle_claimed.return_value = False
+    provider.reserve_recycled_server.return_value = True
+    listed = _server(f"{recycle_server_name_prefix}one")
+    running = _server(f"{recycle_server_name_prefix}one")
+    running.status = "running"
+    provider.get_server.return_value = running
+    with When("the listed server has been powered on since the pass started"):
+        deleted = delete_recyclable_server(
+            server_name="github-runner-9-0-cx22",
+            recyclable_servers=[(listed, provider)],
+            provider_prices={},
+            recycle_grace_period=0,
+        )
+    with Then("the stale snapshot is not deleted"):
+        assert deleted is None
+        provider.delete_server.assert_not_called()
+        provider.release_recycled_server.assert_called_once_with(listed)
+
+
+@TestScenario
+def delete_recyclable_does_not_stamp_a_claimed_server(self):
+    """A missing/renamed server must not receive a recycle timestamp."""
+    provider = MagicMock(recycle_grace_period=60)
+    provider.is_recycle_claimed.return_value = False
+    provider.get_server_tag.return_value = None
+    provider.get_server.return_value = None
+    s = _server(f"{recycle_server_name_prefix}one")
+    with When("grace needs a timestamp but the server is no longer recyclable"):
+        deleted = delete_recyclable_server(
+            server_name="github-runner-9-0-cx22",
+            recyclable_servers=[(s, provider)],
+            provider_prices={},
+            recycle_grace_period=60,
+        )
+    with Then("no stamp and no delete"):
+        assert deleted is None
+        provider.set_server_tags.assert_not_called()
+        provider.delete_server.assert_not_called()
 
 
 @TestFeature
