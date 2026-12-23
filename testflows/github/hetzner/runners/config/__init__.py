@@ -24,6 +24,7 @@ from .config import (
     check_startup_script,
 )
 from .config import standby_runner
+from .config import actions_runner
 from .config import read, write
 from .config import parse_config
 from .config import default_user_config

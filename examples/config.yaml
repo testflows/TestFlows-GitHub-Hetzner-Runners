@@ -26,6 +26,15 @@ config:
     #default_location: ash
     workers: 10
     #scripts:
+    # GitHub Actions runner release, default: release pinned in the startup scripts
+    # version and both checksums must be updated together,
+    # see https://github.com/actions/runner/releases
+    # or use version: latest without sha256 to always install the newest release
+    #actions_runner:
+    #    version: "2.339.1"
+    #    sha256:
+    #        x64: "54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f"
+    #        arm64: "e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0"
     max_powered_off_time: 60
     max_unused_runner_time: 120
     max_runner_registration_time: 120

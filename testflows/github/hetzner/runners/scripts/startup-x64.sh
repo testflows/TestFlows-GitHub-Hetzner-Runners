@@ -9,8 +9,9 @@ cd /home/ubuntu
 
 # GitHub Actions Runner - update version and checksum when upgrading
 # https://github.com/actions/runner/releases
-ACTIONS_RUNNER_VERSION="2.337.0"
-ACTIONS_RUNNER_SHA256="70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613"
+# Both can be overridden with the config.actions_runner option
+ACTIONS_RUNNER_VERSION="${ACTIONS_RUNNER_VERSION:-2.339.1}"
+ACTIONS_RUNNER_SHA256="${ACTIONS_RUNNER_SHA256:-54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f}"
 
 ACTIONS_RUNNER_ARCH="x64"
 ACTIONS_RUNNER_FILE="actions-runner-linux-${ACTIONS_RUNNER_ARCH}-${ACTIONS_RUNNER_VERSION}.tar.gz"
@@ -21,7 +22,10 @@ CACHE_DIR_GITHUB="${CACHE_DIR}/github"
 download_and_verify() {
     echo "Downloading actionsrunner package from GitHub..."
     curl -o "${ACTIONS_RUNNER_FILE}" -L "${ACTIONS_RUNNER_URL}"
-    echo "${ACTIONS_RUNNER_SHA256}  ${ACTIONS_RUNNER_FILE}" | shasum -a 256 -c
+    echo "${ACTIONS_RUNNER_SHA256}  ${ACTIONS_RUNNER_FILE}" | shasum -a 256 -c || {
+        echo "Checksum verification failed for ${ACTIONS_RUNNER_FILE}, aborting"
+        exit 1
+    }
 }
 
 # Try to use cache volume if available

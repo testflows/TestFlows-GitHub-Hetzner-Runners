@@ -27,6 +27,8 @@ from .logger import logger
 from . import metrics
 from .config import Config, check_image, check_startup_script, check_setup_script, check_recycle_script
 from .config import standby_runner as StandbyRunner
+from .config import actions_runner as ActionsRunner
+from .runner_release import get_latest_release
 from .hclient import HClient as Client
 from .utils import get_runner_server_type_and_location
 from .constants import (
@@ -149,9 +151,15 @@ def server_setup(
     github_repository: str,
     runner_labels: str,
     timeout: float = 60,
+    actions_runner: ActionsRunner = None,
 ):
     """Setup new server instance."""
     cache_volume_name = "cache"
+
+    if actions_runner is not None and actions_runner.version == "latest":
+        actions_runner = get_latest_release(server_name=server.name)
+
+    actions_runner_env = get_actions_runner_env(actions_runner, server.server_type)
 
     with Action("Wait for SSH connection to be ready", server_name=server.name):
         wait_ssh(server=server, timeout=timeout)
@@ -257,6 +265,7 @@ def server_setup(
             f'SERVER_ID="{server.id}" '
             f'SERVER_TYPE_NAME="{server.server_type.name}" '
             f'SERVER_LOCATION_NAME="{server.location.name}" '
+            f"{actions_runner_env}"
             f"bash -s' < {startup_script}",
             stacklevel=5,
         )
@@ -410,6 +419,22 @@ def get_server_arch(server_type: ServerType):
     if server_type.name.lower().startswith("ca"):
         return "arm64"
     return "x64"
+
+
+def get_actions_runner_env(actions_runner: ActionsRunner, server_type: ServerType):
+    """Get startup script environment variables that select the GitHub Actions
+    runner release. Empty if there is no release to use, in which case the startup script
+    uses its own default.
+    """
+    if actions_runner is None:
+        return ""
+
+    checksum = actions_runner.sha256[get_server_arch(server_type)]
+
+    return (
+        f'ACTIONS_RUNNER_VERSION="{actions_runner.version}" '
+        f'ACTIONS_RUNNER_SHA256="{checksum}" '
+    )
 
 
 def get_setup_script(
@@ -759,6 +784,7 @@ def create_server(
     semaphore: threading.Semaphore = None,
     active_attempt: list[int] = None,
     attempt: int = 0,
+    actions_runner: ActionsRunner = None,
 ):
     """Create specified number of server instances."""
     start_time = time.time()
@@ -881,6 +907,7 @@ def create_server(
         github_repository=github_repository,
         runner_labels=",".join(labels),
         timeout=timeout,
+        actions_runner=actions_runner,
     )
 
 
@@ -900,6 +927,7 @@ def recycle_server(
     timeout=60,
     without_rebuild: bool = False,
     recycle_script: str = None,
+    actions_runner: ActionsRunner = None,
 ):
     """Repurpose a recycled server as an active runner.
 
@@ -970,6 +998,7 @@ def recycle_server(
         github_repository=github_repository,
         runner_labels=",".join(labels),
         timeout=timeout,
+        actions_runner=actions_runner,
     )
 
 
@@ -1185,6 +1214,7 @@ def scale_up(
     label_prefix: str = config.label_prefix
     meta_label: dict[str, set[str]] = config.meta_label
     scripts: str = config.scripts
+    actions_runner: ActionsRunner = config.actions_runner
     server_prices: dict[str, dict[str, float]] = config.server_prices
     interval: int = -1
 
@@ -1302,6 +1332,7 @@ def scale_up(
                                     timeout=max_server_ready_time,
                                     without_rebuild=recycle_without_rebuild,
                                     recycle_script=recycle_script,
+                                    actions_runner=actions_runner,
                                 )
                                 set_future_attributes(
                                     future,
@@ -1419,6 +1450,7 @@ def scale_up(
                     semaphore=create_server_semaphore,
                     active_attempt=create_server_active_attempt,
                     attempt=create_server_attempt,
+                    actions_runner=actions_runner,
                 )
                 set_future_attributes(
                     future, name, server_type, server_location, server_volumes, labels
