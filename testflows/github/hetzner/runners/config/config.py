@@ -99,6 +99,16 @@ class standby_runner:
 
 
 @dataclass
+class actions_runner:
+    """GitHub Actions runner release, sha256 is keyed by architecture
+    and is not set when version is 'latest'.
+    """
+
+    version: str
+    sha256: dict[str, str] = None
+
+
+@dataclass
 class deploy_:
     server_type: ServerType = dataclasses.field(
         default_factory=lambda: server_type("cx23")
@@ -168,6 +178,7 @@ class Config:
     logger_format: dict = None
     cloud: cloud = dataclasses.field(default_factory=cloud)
     standby_runners: list[standby_runner] = None
+    actions_runner: actions_runner = None
     server_prices: dict[str, dict[str, float]] = None
     config_file: str = None
 
@@ -199,6 +210,7 @@ class Config:
                 "logger_format",
                 "cloud",
                 "standby_runners",
+                "actions_runner",
                 "additional_ssh_keys",
                 "server_prices",
             ]:
@@ -687,6 +699,47 @@ def parse_config(filename: str):
         doc["standby_runners"] = [
             standby_runner(**entry) for entry in doc["standby_runners"]
         ]
+
+    if doc.get("actions_runner") is not None:
+        entry = doc["actions_runner"]
+        assert isinstance(entry, dict), "config.actions_runner: is not a dictionary"
+        for key in entry:
+            assert key in (
+                "version",
+                "sha256",
+            ), f"config.actions_runner.{key}: is not a valid option"
+
+        v = entry.get("version")
+        assert v is not None, "config.actions_runner.version: is not defined"
+        assert isinstance(v, str) and re.fullmatch(
+            r"latest|[0-9]+\.[0-9]+\.[0-9]+", v
+        ), f"config.actions_runner.version: '{v}' is not 'latest' or in the X.Y.Z format"
+
+        if v == "latest":
+            assert (
+                entry.get("sha256") is None
+            ), "config.actions_runner.sha256: should not be defined when version is 'latest'"
+        else:
+            checksums = entry.get("sha256")
+            assert isinstance(
+                checksums, dict
+            ), "config.actions_runner.sha256: is not a dictionary with x64 and arm64 checksums"
+            for arch in checksums:
+                assert arch in (
+                    "x64",
+                    "arm64",
+                ), f"config.actions_runner.sha256.{arch}: is not a valid architecture"
+            for arch in ("x64", "arm64"):
+                v = checksums.get(arch)
+                assert (
+                    v is not None
+                ), f"config.actions_runner.sha256.{arch}: is not defined"
+                assert isinstance(v, str) and re.fullmatch(
+                    r"[0-9a-fA-F]{64}", v
+                ), f"config.actions_runner.sha256.{arch}: is not a SHA-256 checksum"
+                checksums[arch] = v.lower()
+
+        doc["actions_runner"] = actions_runner(**entry)
 
     if doc.get("server_prices") is not None:
         assert False, "config.server_prices: should not be defined"

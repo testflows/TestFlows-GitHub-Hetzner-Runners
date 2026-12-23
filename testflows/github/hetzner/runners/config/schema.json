@@ -313,6 +313,41 @@
                         }
                     }
                 },
+                "actions_runner": {
+                    "description": "GitHub Actions runner release to install, default: release pinned in the startup scripts.",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["version"],
+                    "if": {"properties": {"version": {"const": "latest"}}},
+                    "then": {"not": {"required": ["sha256"]}},
+                    "else": {"required": ["sha256"]},
+                    "properties": {
+                        "version": {
+                            "description": "Runner version, see https://github.com/actions/runner/releases, or 'latest' to use the newest release without specifying sha256.",
+                            "type": "string",
+                            "pattern": "^(latest|[0-9]+\\.[0-9]+\\.[0-9]+)$",
+                            "examples": ["2.339.1", "latest"]
+                        },
+                        "sha256": {
+                            "description": "SHA-256 checksums of the Linux runner packages for each architecture.",
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["x64", "arm64"],
+                            "properties": {
+                                "x64": {
+                                    "description": "Checksum of the linux-x64 package.",
+                                    "type": "string",
+                                    "pattern": "^[0-9a-fA-F]{64}$"
+                                },
+                                "arm64": {
+                                    "description": "Checksum of the linux-arm64 package.",
+                                    "type": "string",
+                                    "pattern": "^[0-9a-fA-F]{64}$"
+                                }
+                            }
+                        }
+                    }
+                },
                 "standby_runners": {
                     "description": "Standby server pool configuration.",
                     "type": "array",
